@@ -1,12 +1,12 @@
-# SciCode-Verified v2 standalone runner
+# SciCode-Verified v2 and v2.2 standalone runner
 
-This directory provides an experimental standalone runner for SciCode-Verified v2. It does not implement the TOP platform adapter. It uses the separate upstream repository for task text, reference data, prompts, skipped-step reference code and scoring helpers. Do not commit credentials, evaluation results, virtual environments or the HDF5 file.
+This directory provides an experimental standalone runner for SciCode-Verified v2 and v2.2. It does not implement the TOP platform adapter. It uses the separate upstream repository for task text, reference data, prompts, skipped-step reference code and scoring helpers. Do not commit credentials, evaluation results, virtual environments or the HDF5 file.
 
 ## Linux prerequisites
 
 - Python 3.11 for the controller; `bubblewrap` (`bwrap`) and `taskset` must be installed and unprivileged user namespaces must work.
-- Two Linux Python 3.11 environments with NumPy/SciPy/h5py/SymPy/Matplotlib. Tested library versions: 2024: numpy 1.26.4, scipy 1.13.1, h5py 3.11.0, sympy 1.13.3, matplotlib 3.9.2; 2025: numpy 2.2.6, scipy 1.15.3, h5py 3.13.0, sympy 1.14.0, matplotlib 3.10.3. Other dependencies may be needed for specific tasks. Controller needs upstream imports and dependencies; install the upstream runtime requirements.
-- A separate checkout of `https://github.com/flyingwagner/scicode-verified.git` at commit `0b40bd4a3a8a7820cd7eac68f1dbee590bac69b4`, and the v2 `test_data_cleaned.h5` in its `scicode_verified/` directory. Follow upstream's README for download. The runner verifies manifest checksums and requires 64 problems and 287 scored steps.
+- Two Linux Python 3.11 environments with NumPy/SciPy/h5py/SymPy/Matplotlib. Tested library versions: 2024: numpy 1.26.4, scipy 1.13.1, h5py 3.11.0, sympy 1.13.3, matplotlib 3.9.2; 2025: numpy 2.4.2, scipy 1.17.1, h5py 3.15.1, sympy 1.14.0, matplotlib 3.10.9. Other dependencies may be needed for specific tasks. Controller needs upstream imports and dependencies; install the upstream runtime requirements.
+- A separate checkout of `https://github.com/flyingwagner/scicode-verified.git` at commit `a7b0a308b99cb010e51bfdee535059c3ebe5e8b0` with v2.2 data (default), or use `--dataset-version v2` with commit `0b40bd4a3a8a7820cd7eac68f1dbee590bac69b4`, and the v2 `test_data_cleaned.h5` in its `scicode_verified/` directory. Follow upstream's README for download. The runner verifies manifest checksums and requires 64 problems and 287 scored steps.
 - A sandbox-compatible interpreter installation: a venv interpreter which resolves under a broad system or home root may be rejected by the sandbox preflight. Do not weaken isolation to bypass this check.
 
 ## Run
@@ -26,7 +26,11 @@ python eval/scicode_verified/run.py \
 
 `run.py` refuses an existing output directory and stores only the key's environment variable name. Remove `--only` for all 64 problems. The default is three independent rounds with background, 1800 seconds per scoring environment, and 2024 OR 2025 grading. `--help` lists the concurrency and limit options. `pipeline.py --experiment <existing-experiment.json> --resume-source <previous-outputs>` is a low-level recovery interface that validates frozen source, config and saved output; do not edit a completed experiment in place. A successful full run writes `outputs/final-summary.json`; an incomplete run must not be interpreted as a full score.
 
-Sub is the number of passing scored steps divided by the number scored; Main is the fraction of problems with all scored steps passing. For three full rounds the denominators are 861 steps and 192 problem trials. Responses consisting solely of `!`, truncated responses and missing terminal events are treated as incomplete, not as valid code. Retrying a model answer is a separate attempt, not a new official pass@1 sample. The runner preserves model imports, which differs from the upstream extraction method and should be disclosed when comparing scores.
+Sub is the number of passing scored steps divided by the number scored; Main is the fraction of problems with all scored steps passing. For three full rounds the denominators are 861 steps and 192 problem trials. Responses consisting solely of `!`, truncated responses and missing terminal events are treated as incomplete, not as valid code. Retrying a model answer is a separate attempt, not a new official pass@1 sample. Version v2.2 calls the pinned release’s extract_code function. The legacy v2 profile preserves model imports. Both execute the original dependency preamble. Do not resume across extraction policies.
+
+In v2.2, grading tries 2024 first and only runs 2025 if the first environment fails. Use `--full-envs` to record both verdicts, or set `parameters.full_envs: true` in the platform profile. Only executed environments appear in `per_env`. Both modes accept any passing environment. The v2 runner still evaluates both environments.
+
+In v2.2, grading errors do not cancel later steps. A generation error blocks dependent steps in the same problem. The runner retries incomplete work once. See errors/round_N for the affected steps. Invalid verdicts are excluded from partial step scores and incomplete problems are excluded from partial main scores. Failed preflight or a changed experiment invalidates the run.
 
 ## Validation status
 

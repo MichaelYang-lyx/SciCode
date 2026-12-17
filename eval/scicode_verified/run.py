@@ -29,6 +29,8 @@ def main():
     parser.add_argument('--rounds', type=int, default=3)
     parser.add_argument('--max-active-rounds', type=int, default=1)
     parser.add_argument('--api-timeout', type=int, default=1800)
+    parser.add_argument('--full-envs', action='store_true',
+                        help='Run both grading environments even when 2024 passes (v2.2)')
     parser.add_argument('--grading-timeout', type=int, default=1800)
     parser.add_argument('--only', default='', help='comma-separated problem IDs')
     parser.add_argument('--without-background', action='store_true')
@@ -56,6 +58,7 @@ def main():
                        'stream': not args.non_stream},
         'grading': {'envs': {'2024': str(pathlib.Path(args.env_2024).expanduser().absolute()),
                              '2025': str(pathlib.Path(args.env_2025).expanduser().absolute())},
+                    **({'full_envs': args.full_envs} if args.dataset_version == 'v2.2' else {}),
                     'timeout_seconds': args.grading_timeout,
                     'workers_per_round': args.grading_workers,
                     'global_cpu_slots': args.cpu_slots, 'slot_dir': str(out / 'cpu_slots')},
