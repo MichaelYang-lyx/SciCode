@@ -30,7 +30,7 @@ Sub is the number of passing scored steps divided by the number scored; Main is 
 
 In v2.2, grading tries 2024 first and only runs 2025 if the first environment fails. Use `--full-envs` to record both verdicts, or set `parameters.full_envs: true` in the platform profile. Only executed environments appear in `per_env`. Both modes accept any passing environment. The v2 runner still evaluates both environments.
 
-In v2.2, grading errors do not cancel later steps. A generation error blocks dependent steps in the same problem. The runner retries incomplete work once. See errors/round_N for the affected steps. Invalid verdicts are excluded from partial step scores and incomplete problems are excluded from partial main scores. Failed preflight or a changed experiment invalidates the run.
+In v2.2, grading errors do not cancel later steps. A generation error blocks dependent steps in the same problem. The v2.2 runner makes up to eight attempts per failed API request. The initial delay is 12 seconds for rate limits and 3 seconds otherwise, doubling up to 90 seconds. A rejected reasoning effort is removed for the run and retried immediately within the same budget. No automatic second pass runs after the rounds finish. Invalid model answers and grading failures do not trigger another generation. See errors/round_N for the affected steps. Invalid verdicts are excluded from partial step scores and incomplete problems are excluded from partial main scores. Failed preflight or a changed experiment invalidates the run.
 
 ## Validation status
 
