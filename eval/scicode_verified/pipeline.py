@@ -47,8 +47,8 @@ def dataset_version(config: dict[str, Any]) -> str:
 
 
 GRADING_VERSIONS = {
-    "2024": {"numpy": "1.26.4", "scipy": "1.13.1"},
-    "2025": {"numpy": "2.4.2", "scipy": "1.17.1"},
+    "2024": {"numpy": "1.26.4", "scipy": "1.13.1", "h5py": "3.11.0", "sympy": "1.13.3"},
+    "2025": {"numpy": "2.4.2", "scipy": "1.17.1", "h5py": "3.15.1", "sympy": "1.14.0"},
 }
 
 
@@ -81,16 +81,17 @@ def atomic_json(path: Path, value: Any) -> None:
 def record_failure(config: dict[str, Any], round_no: int, scope: str,
                    identifier: str, exc: BaseException) -> None:
     """Keep the original worker error independently of cancellation errors."""
-    message = str(exc)
-    if message.startswith("Evaluation stopped"):
-        return
+    message = str(exc) or type(exc).__name__
     secret = os.environ.get(config["model"]["api_key_env"], "")
     if secret:
         message = message.replace(secret, "[redacted]")
     safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", identifier)
-    atomic_json(Path(config["output"]) / "errors" / f"round_{round_no}" /
-                f"{scope}_{safe_id}.json", {"error_type": type(exc).__name__,
-                                            "error_message": message})
+    try:
+        atomic_json(Path(config["output"]) / "errors" / f"round_{round_no}" /
+                    f"{scope}_{safe_id}.json", {"error_type": type(exc).__name__,
+                                                "error_message": message})
+    except OSError:
+        print(f"Cannot persist {scope} error for round {round_no}, {safe_id}: {type(exc).__name__}", flush=True)
 
 
 def atomic_text(path: Path, text: str) -> None:
@@ -196,7 +197,6 @@ def load_upstream(source: Path) -> Any:
         raise InfrastructureError(f"Cannot load upstream runner: {path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    module.extract_code = extract_model_code
     return module
 
 
@@ -238,6 +238,7 @@ def preflight(config: dict[str, Any], upstream: Any) -> list[dict[str, Any]]:
     version = dataset_version(config)
     source = Path(config["source"])
     problems = load_dataset(source, upstream.SKIP, config["benchmark"].get("only", ""), version)
+    full_envs(config)  # Validate before starting generation.
     envs = config["grading"]["envs"]
     if set(envs) != {"2024", "2025"}:
         raise InfrastructureError("Exactly the 2024 and 2025 grading environments are required")
@@ -502,10 +503,25 @@ def grade_step(config: dict[str, Any], code: str, cases: list[str], step_id: str
         return _grade_step_locked(config, code, cases, step_id, directory, stop)
 
 
+def full_envs(config):
+    # Preserve the original v2 contract. v2.2 follows the upstream first-pass default.
+    value = config["grading"].get("full_envs", False)
+    if type(value) is not bool:
+        raise ValueError("full_envs must be a boolean")
+    return dataset_version(config) == "v2" or value
+
+
+def saved_env_labels(config, saved):
+    if not full_envs(config) and saved.get("per_env") == {"2024": True} and saved.get("passed") is True:
+        return ("2024",)
+    return ("2024", "2025")
+
+
 def _grade_step_locked(config: dict[str, Any], code: str, cases: list[str], step_id: str,
                        directory: Path, stop: threading.Event) -> dict[str, Any]:
     if stop.is_set():
         raise InfrastructureError("Evaluation stopped before grading")
+    fixed_header = code.partition("\n\n")[0]
     lines = [code, "import sys; sys.path.insert(0, '/vendor')",
              "from scicode.parse.parse import process_hdf5_to_tuple",
              f"targets = process_hdf5_to_tuple({step_id!r}, {len(cases)}, '/test_data.h5')"]
@@ -516,7 +532,11 @@ def _grade_step_locked(config: dict[str, Any], code: str, cases: list[str], step
         script = Path(temp) / "test.py"
         script.write_text("\n".join(lines), encoding="utf-8")
         env_results, within_300 = {}, {}
-        for label, python in config["grading"]["envs"].items():
+        unavailable = []
+        missing_symbols = []
+        run_all = full_envs(config)
+        for label in ("2024", "2025"):
+            python = config["grading"]["envs"][label]
             with cpu_slot(config, stop) as cpu:
                 start = time.monotonic()
                 cmd = sandbox_command(python, script, Path(config["source"]), cpu)
@@ -530,17 +550,39 @@ def _grade_step_locked(config: dict[str, Any], code: str, cases: list[str], step
                     stdout, stderr = proc.communicate()
                     timed_out = True
                 elapsed = round(time.monotonic() - start, 3)
-                if not timed_out and stderr.startswith("bwrap:"):
-                    raise InfrastructureError(f"Grading infrastructure failure in {label}")
-                if not timed_out and (proc.returncode in {-9, 137} or "MemoryError" in stderr):
-                    raise RuntimeError(f"Grading subprocess failed in {label} (exit {proc.returncode})")
+                frame = re.search(r'File "/test.py", line (\d+), in <module>\n\s+(.+)', stderr)
+                header_error = bool(
+                    frame and int(frame.group(1)) <= len(fixed_header.splitlines())
+                    and frame.group(2).strip().startswith(("from ", "import "))
+                    and ("ImportError:" in stderr or "ModuleNotFoundError:" in stderr)
+                )
+                environment_error = not timed_out and proc.returncode != 0 and bool(
+                    header_error or stderr.startswith("bwrap:") or proc.returncode in {-9, 137}
+                    or "MemoryError" in stderr or (frame and frame.group(2).strip().startswith(
+                        ("targets = process_hdf5_to_tuple(", "from scicode.parse.parse import ")
+                    ))
+                )
+                if environment_error:
+                    unavailable.append(label)
+                    # Official era-specific imports can be absent in one environment.
+                    # Never rewrite the benchmark preamble or model output.
+                    if header_error and "ImportError: cannot import name" in stderr:
+                        missing_symbols.append(label)
                 result = {"passed": not timed_out and proc.returncode == 0, "timeout": timed_out,
+                          "environment_error": environment_error, "preamble_import_error": header_error,
                           "duration_seconds": elapsed, "cpu": cpu, "returncode": proc.returncode,
                           "stdout_tail": stdout[-4000:], "stderr_tail": stderr[-4000:]}
                 atomic_json(directory / f"{step_id}.execution.{label}.json", result)
                 env_results[label] = result["passed"]
                 within_300[label] = result["passed"] and elapsed <= 300
+            if env_results[label] and not run_all:
+                break
+    compatible_verdict = len(unavailable) < len(env_results) and missing_symbols == unavailable
+    if unavailable and not compatible_verdict and not any(env_results.values()):
+        raise RuntimeError("Grading environment unavailable: " + ", ".join(unavailable))
     outcome = {"step_id": step_id, "passed": any(env_results.values()), "per_env": env_results}
+    if unavailable:
+        outcome["environment_warnings"] = unavailable
     if config["grading"]["timeout_seconds"] == 1800:
         outcome["passed_300_derived"] = any(within_300.values())
     atomic_json(directory / f"{step_id}.score.json", outcome)
@@ -553,27 +595,59 @@ def run_problem(config: dict[str, Any], upstream: Any, problem: dict[str, Any], 
     bg = config["benchmark"]["with_background"]
     model_dir = config["model"]["name"].replace("/", "__")
     directory = Path(config["output"]) / f"repeat_{round_no}" / f"cleaned_{model_dir}" / ("with_bg" if bg else "no_bg") / pid
-    directory.mkdir(parents=True, exist_ok=True)
     previous, cumulative, futures, usages = [], problem["required_dependencies"], [], []
     resume_root = config.get("_resume_source")
     resume_model_dir = config.get("_resume_model", config["model"]["name"]).replace("/", "__")
     old_directory = (Path(resume_root) / f"repeat_{round_no}" / f"cleaned_{resume_model_dir}" /
                      ("with_bg" if bg else "no_bg") / pid) if resume_root else None
+
+    def generation_failed(step_id, prompt, exc):
+        previous_raw = directory / f"{step_id}.raw.json"
+        if previous_raw.exists():
+            atomic_json(directory / f"{step_id}.attempt-1.json", json.loads(previous_raw.read_text()))
+        atomic_json(directory / f"{step_id}.raw.json", {
+            "step_id": step_id, "model": config["model"]["name"], "with_background": bg,
+            "generation": config["generation"], "prompt": prompt,
+            "response": exc.response.get("content"),
+            "reasoning_content": exc.response.get("reasoning_content"),
+            "finish_reason": exc.response.get("finish_reason"),
+            "usage": exc.response.get("usage"), "generation_error": str(exc),
+            "stream_diagnostics": exc.response.get("stream_diagnostics"),
+        })
+        record_failure(config, round_no, "generation", step_id, exc)
+        # Later prompts in this problem depend on the unavailable solution.
+        return {"problem_id": pid, "futures": futures, "usages": usages,
+                "incomplete_step": step_id, "error": str(exc)}
+
     for index, step in enumerate(problem["sub_steps"]):
         if stop.is_set():
             raise InfrastructureError("Evaluation stopped after an earlier error")
         verify_config(config)
         step_id = str(step["step_number"])
         if (pid, index) in upstream.SKIP:
-            gold = (upstream.SCICODE_DATA / f"{step_id}.txt").read_text()
+            try:
+                gold = (upstream.SCICODE_DATA / f"{step_id}.txt").read_text()
+            except Exception as exc:
+                # Unscored official context. Attribute its absence to the first blocked prompt.
+                blocked = next((str(t["step_number"]) for j, t in enumerate(problem["sub_steps"])
+                                if j > index and (pid, j) not in upstream.SKIP), None)
+                if blocked is None:
+                    break
+                return generation_failed(blocked, "", GenerationIncomplete(
+                    f"Missing prerequisite {step_id}: {type(exc).__name__}", {}))
             code = re.sub(r"^\s*(import .*|from .*\s+import\s+.*)", "", gold, flags=re.MULTILINE)
             atomic_text(directory / f"{step_id}.code.py", code)
         else:
-            prompt = upstream.build_prompt(problem, index, previous, bg)
+            prompt, response = "", {}
+            try:
+                prompt = upstream.build_prompt(problem, index, previous, bg)
+            except Exception as exc:
+                return generation_failed(step_id, prompt, GenerationIncomplete(
+                    f"Prompt construction failed: {type(exc).__name__}", {}))
             old_raw = old_directory / f"{step_id}.raw.json" if old_directory else None
             raw = json.loads(old_raw.read_text()) if old_raw and old_raw.is_file() else None
             reusable = bool(raw and not raw.get("generation_error") and raw.get("extracted_code") and
-                            raw.get("finish_reason") in ("stop", "end_turn"))
+                            raw.get("finish_reason") in ("stop", "end_turn", "stop_sequence"))
             if reusable:
                 if (raw.get("step_id") != step_id or raw.get("model") not in config.get("_allowed_resume_models", [config["model"]["name"]]) or
                     raw.get("with_background") != bg or not generation_compatible(raw.get("generation"), config["generation"]) or
@@ -586,25 +660,23 @@ def run_problem(config: dict[str, Any], upstream: Any, problem: dict[str, Any], 
                     atomic_json(directory / f"{step_id}.attempt-1.json", raw)
                 try:
                     response = generate(config, prompt)
-                except GenerationIncomplete as exc:
-                    previous_raw = directory / f"{step_id}.raw.json"
-                    if previous_raw.exists():
-                        atomic_json(directory / f"{step_id}.attempt-1.json", json.loads(previous_raw.read_text()))
-                    atomic_json(directory / f"{step_id}.raw.json", {
-                        "step_id": step_id, "model": config["model"]["name"], "with_background": bg,
-                        "generation": config["generation"], "prompt": prompt,
-                        "response": exc.response.get("content"),
-                        "reasoning_content": exc.response.get("reasoning_content"),
-                        "finish_reason": exc.response.get("finish_reason"),
-                        "usage": exc.response.get("usage"), "generation_error": str(exc),
-                        "stream_diagnostics": exc.response.get("stream_diagnostics"),
-                    })
-                    record_failure(config, round_no, "generation", step_id, exc)
-                    if config["generation"].get("stop_on_api_error", True):
+                    if not isinstance(response, dict):
+                        raise GenerationIncomplete("Invalid generation response", {})
+                    code = upstream.extract_code(response["content"])
+                    for field in ("finish_reason", "reasoning_content", "usage"):
+                        if field not in response:
+                            raise GenerationIncomplete(f"Missing response field: {field}", response)
+                    if not code.strip():
+                        raise GenerationIncomplete("No executable code extracted", response)
+                except Exception as exc:
+                    if config["generation"].get("stop_on_api_error", False) and config["benchmark"].get("version") != "v2.2":
+                        record_failure(config, round_no, "generation", step_id, exc)
                         raise
-                    return {"problem_id": pid, "futures": futures, "usages": usages,
-                            "incomplete_step": step_id, "error": str(exc)}
-            code = upstream.extract_code(response["content"])
+                    if not isinstance(exc, GenerationIncomplete):
+                        exc = GenerationIncomplete(f"Generation failed: {type(exc).__name__}", response or {})
+                    return generation_failed(step_id, prompt, exc)
+            if reusable:
+                code = raw["extracted_code"]
             if not code.strip():
                 raise InfrastructureError(f"Code extraction yielded no code for step {step_id}")
             if not reusable:
@@ -627,7 +699,7 @@ def run_problem(config: dict[str, Any], upstream: Any, problem: dict[str, Any], 
                     raise InfrastructureError(f"Saved code differs from generation for step {step_id}")
                 saved = json.loads(old_score.read_text())
                 envs = {label: json.loads((old_directory / f"{step_id}.execution.{label}.json").read_text())
-                        for label in ("2024", "2025")}
+                        for label in saved_env_labels(config, saved)}
                 if (saved.get("step_id") != step_id or
                     saved.get("per_env") != {k: v["passed"] for k, v in envs.items()} or
                     saved.get("passed") != any(v["passed"] for v in envs.values())):
@@ -638,13 +710,18 @@ def run_problem(config: dict[str, Any], upstream: Any, problem: dict[str, Any], 
                 future = concurrent.futures.Future()
                 future.set_result(saved)
             else:
-                future = grader.submit(grade_step, config, cumulative, step["test_cases"], step_id, directory, stop)
-            def signal_failure(f: concurrent.futures.Future, failed_step: str = step_id) -> None:
-                if not f.cancelled() and f.exception() is not None:
-                    record_failure(config, round_no, "grading", failed_step, f.exception())
-                    if isinstance(f.exception(), (InfrastructureError, OSError)):
-                        stop.set()
-            future.add_done_callback(signal_failure)
+                previous_failure = Path(config["output"]) / "errors" / f"round_{round_no}" / f"grading_{step_id}.json"
+                if old_directory and previous_failure.is_file():
+                    atomic_json(directory / f"{step_id}.grading-retry.json", {"step_id": step_id})
+                try:
+                    future = grader.submit(grade_step, config, cumulative, step["test_cases"], step_id, directory, stop)
+                except Exception as exc:
+                    future = concurrent.futures.Future()
+                    future.set_exception(exc)
+            def persist_error(done, sid=step_id):
+                if not done.cancelled() and done.exception() is not None:
+                    record_failure(config, round_no, "grading", sid, done.exception())
+            future.add_done_callback(persist_error)
             futures.append((step_id, future))
     return {"problem_id": pid, "futures": futures, "usages": usages}
 
@@ -664,23 +741,29 @@ def run_round(config: dict[str, Any], upstream: Any, problems: list[dict[str, An
                 try:
                     generated.append(future.result())
                 except Exception as exc:
-                    record_failure(config, number, "generation", pending[future], exc)
-                    stop.set()
-                    raise
+                    verify_config(config)
+                    record_failure(config, number, "problem", pending[future], exc)
+                    if stop.is_set() or config["benchmark"].get("version") != "v2.2":
+                        raise
+                    # Last resort for a problem-local filesystem or checkpoint failure.
+                    # Never synthesize a verdict or reuse an invalid checkpoint.
+                    pid = pending[future]
+                    generated.append({"problem_id": pid, "futures": [], "usages": [],
+                                      "incomplete_step": pid, "phase": "problem", "error": type(exc).__name__})
         results = []
         incomplete = []
         for item in generated:
             problem_id = item["problem_id"]
             if item.get("incomplete_step"):
                 incomplete.append({"problem_id": problem_id, "step": item["incomplete_step"],
-                                   "phase": "generation", "error": item["error"]})
+                                   "phase": item.get("phase", "generation"), "error": item["error"]})
             steps, grading_errors = [], []
             for step_id, future in item["futures"]:
                 try:
                     steps.append(future.result())
-                except (InfrastructureError, OSError):
-                    raise
                 except Exception as exc:
+                    if future.cancelled():
+                        record_failure(config, number, "grading", step_id, exc)
                     record = {"problem_id": problem_id, "step": step_id, "phase": "grading",
                               "error": type(exc).__name__}
                     incomplete.append(record)
@@ -827,13 +910,19 @@ def main() -> None:
     stop = threading.Event()
     try:
         upstream = load_upstream(Path(config["source"]))
+        policy = "upstream_extract_code"
+        if dataset_version(config) == "v2":
+            upstream.extract_code = extract_model_code
+            policy = "preserve_model_imports"
         problems = preflight(config, upstream)
+        if old_preflight and old_preflight.get("extraction_policy") != policy:
+            raise InfrastructureError("Resume extraction policy differs")
         if old_preflight:
             for key in ("manifest_version", "grading_env_versions", "source_hashes"):
                 if old_preflight.get(key) != config["preflight"].get(key):
                     raise InfrastructureError(f"Resume environment or source differs: {key}")
         config["preflight"]["pipeline_sha256"] = sha256_file(Path(__file__))
-        config["preflight"]["extraction_policy"] = "preserve_model_imports"
+        config["preflight"]["extraction_policy"] = policy
         config["preflight"]["config_digest"] = config["_config_digest"]
         atomic_json(path, {k: v for k, v in config.items() if not k.startswith("_")})
         verify_config(config)

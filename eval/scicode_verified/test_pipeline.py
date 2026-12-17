@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -106,6 +107,131 @@ class GradingIsolationTests(unittest.TestCase):
         scores = {row["problem_id"]: row for row in result["results"]}
         self.assertIsNone(scores["33"]["problem_correct"])
         self.assertTrue(all(scores[str(i)]["n_steps_scored"] == 3 for i in range(34, 38)))
+
+
+    def test_v22_mixed_errors_do_not_cancel_the_batch(self):
+        def generate(config, prompt):
+            if prompt == "34":
+                raise TimeoutError()
+            return dict(content="pass", reasoning_content=None, finish_reason="stop", usage={})
+
+        def grade(config, code, cases, step, directory, stop):
+            if step == "33.1":
+                raise pipeline.InfrastructureError("sandbox down")
+            if step == "35.1":
+                raise OSError("spawn failed")
+            return {"step_id": step, "passed": True}
+
+        upstream = SimpleNamespace(SKIP=set(), build_prompt=lambda p, *_: str(p["problem_id"]),
+                                   extract_code=lambda text: text)
+        problems = [dict(problem_id=i, required_dependencies="", sub_steps=[
+            dict(step_number=f"{i}.{j}", test_cases=[]) for j in range(1, 4)]) for i in range(33, 38)]
+        with (tempfile.TemporaryDirectory() as output, mock.patch.object(pipeline, "verify_config"),
+              mock.patch.object(pipeline, "generate", side_effect=generate),
+              mock.patch.object(pipeline, "grade_step", side_effect=grade)):
+            config = dict(output=output, model=dict(name="test", api_key_env="TEST_KEY"),
+                          benchmark=dict(version="v2.2", with_background=True),
+                          grading=dict(workers_per_round=1), _config_digest="test",
+                          generation=dict(workers_per_round=1, stop_on_api_error=True))
+            stop = threading.Event()
+            result = pipeline.run_round(config, upstream, problems, 1, stop)
+            self.assertFalse(stop.is_set())
+            self.assertEqual(result["steps_total"], 10)
+            self.assertEqual({x["step"] for x in result["incomplete"]}, {"33.1", "34.1", "35.1"})
+            self.assertEqual(sum(p["problem_correct"] is True for p in result["results"]), 2)
+            self.assertEqual(len(list(Path(output).glob("errors/round_1/*.json"))), 3)
+
+    def test_load_upstream_keeps_the_release_extractor(self):
+        with tempfile.TemporaryDirectory() as folder:
+            script = Path(folder) / "eval_clean/run_deepseek_eval.py"
+            script.parent.mkdir()
+            script.write_text("def extract_code(text): return 'official:' + text")
+            upstream = pipeline.load_upstream(Path(folder))
+            self.assertEqual(upstream.extract_code("answer"), "official:answer")
+
+    def test_first_pass_and_full_envs(self):
+        from contextlib import nullcontext
+        for version, flag, first, expected in [
+            ("v2.2", None, 0, {"2024": True}),
+            ("v2.2", False, 0, {"2024": True}),
+            ("v2.2", False, 1, {"2024": False, "2025": True}),
+            ("v2.2", True, 0, {"2024": True, "2025": True}),
+            ("v2", None, 0, {"2024": True, "2025": True}),
+        ]:
+            config = {"benchmark": {"version": version}, "source": "/tmp",
+                      "grading": {"envs": {"2025": "b", "2024": "a"}, "timeout_seconds": 1800}}
+            if flag is not None:
+                config["grading"]["full_envs"] = flag
+            def proc(rc):
+                child = mock.Mock(returncode=rc)
+                child.communicate.return_value = ("", "")
+                return child
+            with (self.subTest(version=version, flag=flag, first=first), tempfile.TemporaryDirectory() as folder,
+                  mock.patch.object(pipeline, "cpu_slot", side_effect=lambda *_: nullcontext(0)),
+                  mock.patch.object(pipeline, "sandbox_command", return_value=[]) as cmd,
+                  mock.patch.object(pipeline.subprocess, "Popen", side_effect=[proc(first), proc(0)])):
+                score = pipeline.grade_step(config, "pass", [], "28.1", Path(folder), threading.Event())
+                self.assertEqual(score["per_env"], expected)
+                self.assertEqual([c.args[0] for c in cmd.call_args_list], ["a","b"][:len(expected)])
+                self.assertEqual(pipeline.saved_env_labels(config, score), tuple(expected))
+                self.assertEqual((Path(folder) / "28.1.execution.2025.json").exists(), "2025" in expected)
+                self.assertNotIn("environment_warnings", score)
+                self.assertTrue(score["passed"])
+        config["grading"]["full_envs"] = "false"
+        with self.assertRaises(ValueError):
+            pipeline.full_envs(config)
+
+    def test_official_import_is_not_rewritten(self):
+        from contextlib import nullcontext
+
+        config = {"benchmark": {"version": "v2.2"}, "source": "/tmp",
+                  "grading": {"envs": {"2024": "a", "2025": "b"}, "timeout_seconds": 1800}}
+        code = "import numpy as np\nfrom scipy.integrate import simps\n\ndef answer(): pass"
+        scripts = []
+        def command(python, path, *args):
+            scripts.append(path.read_text())
+            return [python]
+        first, second = mock.Mock(returncode=1), mock.Mock(returncode=1)
+        first.communicate.return_value = ("", "AssertionError")
+        second.communicate.return_value = ("", '  File "/test.py", line 2, in <module>\n'
+                                           "    from scipy.integrate import simps\n"
+                                           "ImportError: cannot import name 'simps'")
+        with (tempfile.TemporaryDirectory() as folder,
+              mock.patch.object(pipeline, "cpu_slot", side_effect=lambda *_: nullcontext(0)),
+              mock.patch.object(pipeline, "sandbox_command", side_effect=command),
+              mock.patch.object(pipeline.subprocess, "Popen", side_effect=[first, second])):
+            score = pipeline.grade_step(config, code, [], "28.1", Path(folder), threading.Event())
+        self.assertEqual(len(scripts), 2)
+        self.assertTrue(all(script.startswith(code) for script in scripts))
+        self.assertFalse(score["passed"])
+        self.assertEqual(score["environment_warnings"], ["2025"])
+
+    def test_environment_failure_does_not_turn_into_a_wrong_answer(self):
+        from contextlib import nullcontext
+
+        config = {"benchmark": {"version": "v2"}, "source": "/tmp",
+                  "grading": {"envs": {"2024": "a", "2025": "b"}, "timeout_seconds": 1800}}
+        def proc(exit_code, trace):
+            child = mock.Mock(returncode=exit_code)
+            child.communicate.return_value = ("", trace)
+            return child
+        trace = ('Traceback (most recent call last):\n  File "/test.py", line 1, in <module>\n'
+                 '    import missing_dependency\nModuleNotFoundError: missing_dependency')
+        for passed in (True, False):
+            with (tempfile.TemporaryDirectory() as folder,
+                  mock.patch.object(pipeline, "cpu_slot", side_effect=lambda *_: nullcontext(0)),
+                  mock.patch.object(pipeline, "sandbox_command", return_value=[]),
+                  mock.patch.object(pipeline.subprocess, "Popen", side_effect=[
+                      proc(1, trace), proc(0 if passed else 1, "" if passed else "AssertionError")])):
+                args = (config, "import missing_dependency\n\ndef answer(): pass", [], "5.1",
+                        Path(folder), threading.Event())
+                if passed:
+                    self.assertTrue(pipeline.grade_step(*args)["passed"])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "environment unavailable"):
+                        pipeline.grade_step(*args)
+                    self.assertFalse((Path(folder) / "5.1.score.json").exists())
+                self.assertTrue(json.loads((Path(folder) / "5.1.execution.2024.json").read_text())["environment_error"])
 
 
 if __name__ == '__main__':
