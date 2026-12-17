@@ -56,6 +56,62 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(seen[0][0], 'https://example.test/v1/messages')
         self.assertEqual(seen[0][1]['max_tokens'], 123)
 
+    def test_request_budget_and_backoff(self):
+        for version, status, delays in [
+            ("v2.2", 429, [12, 24, 48, 90, 90, 90, 90]),
+            ("v2.2", 503, [3, 6, 12, 24, 48, 90, 90]),
+            ("v2", 503, []),
+        ]:
+            cfg = dict(self.config(), benchmark={"version": version})
+            errors = [pipeline.urllib.error.HTTPError("https://example.test", status, "error", {},
+                                                     io.BytesIO(b"{}")) for _ in range(8)]
+            with (self.subTest(version=version, status=status),
+                  mock.patch.object(pipeline.urllib.request, "urlopen", side_effect=errors) as call,
+                  mock.patch.object(pipeline.time, "sleep") as sleep):
+                with self.assertRaises(pipeline.RequestFailure):
+                    pipeline.request_generation(cfg, "prompt")
+                self.assertEqual(call.call_count, len(delays) + 1)
+                self.assertEqual(sleep.call_args_list, [mock.call(n) for n in delays])
+
+    def test_effort_rejection_and_recovery(self):
+        cfg = dict(self.config(), benchmark={"version": "v2.2"})
+        cfg["generation"]["extra_body"]["reasoning_effort"] = "max"
+        err = pipeline.urllib.error.HTTPError("https://example.test", 400, "error", {},
+            io.BytesIO(b'{"error":{"message":"reasoning_effort unsupported"}}'))
+        ok = Response({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+        with (mock.patch.object(pipeline.urllib.request, "urlopen", side_effect=[err, TimeoutError(), ok, ok]) as call,
+              mock.patch.object(pipeline.time, "sleep") as sleep):
+            for _ in range(2):
+                self.assertEqual(pipeline.request_generation(cfg, "prompt")["content"], "ok")
+            sleep.assert_called_once_with(6)
+            efforts = [json.loads(c.args[0].data).get("reasoning_effort") for c in call.call_args_list]
+            self.assertEqual(efforts, ["max", None, None, None])
+            self.assertEqual(cfg["generation"]["extra_body"]["reasoning_effort"], "max")
+
+    def test_no_new_answer_on_truncation(self):
+        cfg = dict(self.config(), benchmark={"version": "v2.2"})
+        response = Response({"choices": [{"message": {"content": "partial"}, "finish_reason": "length"}]})
+        with mock.patch.object(pipeline.urllib.request, "urlopen", return_value=response) as call:
+            with self.assertRaises(pipeline.GenerationIncomplete):
+                pipeline.request_generation(cfg, "prompt")
+            call.assert_called_once()
+
+    def test_incomplete_round_is_not_replayed_in_v22(self):
+        for version, expected in [("v2.2", 1), ("v2", 2)]:
+            with (tempfile.TemporaryDirectory() as folder,
+                  mock.patch.object(pipeline, "load_upstream", return_value=SimpleNamespace()),
+                  mock.patch.object(pipeline, "verify_config"),
+                  mock.patch.object(pipeline, "preflight", return_value=[]),
+                  mock.patch.object(pipeline, "run_round", return_value={
+                      "round": 1, "status": "incomplete", "incomplete": [{"step": "28.1"}]}) as run):
+                path = Path(folder) / "experiment.json"
+                path.write_text(json.dumps(dict(source=folder, output=folder, preflight={}, model={"name": "test"},
+                                                benchmark=dict(version=version, rounds=1))))
+                with mock.patch.object(sys, "argv", ["pipeline.py", "--experiment", str(path)]):
+                    pipeline.main()
+                self.assertEqual(run.call_count, expected)
+                self.assertEqual(json.loads((Path(folder) / "final-summary.json").read_text())["status"], "incomplete")
+
     def test_resume_generation_compatibility(self):
         a = self.config()['generation']
         b = dict(a, workers_per_round=4, api_timeout_seconds=3600)

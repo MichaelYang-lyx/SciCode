@@ -294,6 +294,52 @@ def _endpoint(base: str, protocol: str) -> str:
     return base + "/chat/completions"
 
 
+class RequestFailure(GenerationIncomplete):
+    """Transport/provider failure. Never retry successfully returned model answers."""
+
+    def __init__(self, message, response, diagnostic=""):
+        super().__init__(message, response)
+        # Classify the provider message without persisting request or credential details.
+        text = f"{message} {diagnostic}".lower()
+        self.rate_limited = any(w in text for w in ("429", "rate", "limit"))
+        self.effort_rejected = "reasoning" in text and any(
+            w in text for w in ("unsupport", "not supported", "invalid", "unrecogn", "unexpected", "must be")
+        )
+
+
+def request_generation(config, prompt):
+    """Match the v2.2 reference gen() attempt budget across native and platform protocols."""
+    if config.get("benchmark", {}).get("version") != "v2.2":
+        return generate(config, prompt)
+    gen = config["generation"]
+    body = gen.get("extra_body") or {}
+    effort = gen.get("reasoning_effort") or body.get("reasoning_effort")
+    if config["model"].get("protocol") == "openai_responses":
+        effort = (body.get("reasoning") or {}).get("effort")
+    for attempt in range(8):
+        disabled = config.get("_effort_disabled", False)
+        current = config
+        if disabled and effort:
+            extra = dict(body)
+            extra.pop("reasoning_effort", None)
+            if config["model"].get("protocol") == "openai_responses":
+                remaining = dict(extra.pop("reasoning", {}))
+                remaining.pop("effort", None)
+                if remaining:
+                    extra["reasoning"] = remaining
+            current = {**config, "generation": {**gen, "reasoning_effort": None, "extra_body": extra}}
+        try:
+            return generate(current, prompt)
+        except RequestFailure as exc:
+            if attempt == 7:
+                raise
+            if effort and not disabled and exc.effort_rejected:
+                config["_effort_disabled"] = True
+                print("Provider rejected reasoning effort; retrying without it for this run", flush=True)
+                continue
+            time.sleep(min(90, (12 if exc.rate_limited else 3) * 2**attempt))
+
+
 def generate(config: dict[str, Any], prompt: str) -> dict[str, Any]:
     model, gen = config["model"], config["generation"]
     api_key = os.environ.get(model["api_key_env"], "")
@@ -377,7 +423,10 @@ def generate(config: dict[str, Any], prompt: str) -> dict[str, Any]:
                         if len(stream_diagnostics) > 12:
                             del stream_diagnostics[0]
                     if event.get("error") or event.get("type") == "error":
-                        raise GenerationIncomplete("Model stream reported an error", {"content": "".join(chunks), "reasoning_content": "".join(thought), "finish_reason": finish, "usage": usage})
+                        raise RequestFailure("Model stream reported an error", {
+                            "content": "".join(chunks), "reasoning_content": "".join(thought),
+                            "finish_reason": finish, "usage": usage,
+                        }, diagnostic=event.get("error"))
                     if model["protocol"] == "anthropic":
                         kind = event.get("type")
                         if kind == "message_start":
@@ -405,23 +454,24 @@ def generate(config: dict[str, Any], prompt: str) -> dict[str, Any]:
                             finish = choice.get("finish_reason") or finish
                 text, thinking = "".join(chunks), "".join(thought)
                 if not terminal:
-                    raise GenerationIncomplete("Model stream did not include a terminal event",
+                    raise RequestFailure("Model stream did not include a terminal event",
                                                {"content": text, "reasoning_content": thinking or None,
                                                 "finish_reason": finish, "usage": usage})
     except urllib.error.HTTPError as exc:
         detail = {}
+        error = {}
         try:
             payload = json.loads(exc.read(65536).decode("utf-8", errors="replace"))
             error = payload.get("error", {}) if isinstance(payload, dict) else {}
             if isinstance(error, dict):
                 detail = {k: error[k] for k in ("type", "code", "param") if k in error}
-        except (ValueError, OSError):
+        except (ValueError, OSError, AttributeError, http.client.HTTPException):
             pass
-        raise GenerationIncomplete(f"Model API request failed: HTTP {exc.code}; details={detail}",
+        raise RequestFailure(f"Model API request failed: HTTP {exc.code}; details={detail}",
                                    {"content": "".join(chunks), "reasoning_content": "".join(thought),
-                                    "finish_reason": finish, "usage": usage}) from exc
+                                    "finish_reason": finish, "usage": usage}, diagnostic=error) from exc
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, http.client.HTTPException) as exc:
-        raise GenerationIncomplete(f"Model API request failed: {type(exc).__name__}",
+        raise RequestFailure(f"Model API request failed: {type(exc).__name__}",
                                    {"content": "".join(chunks), "reasoning_content": "".join(thought),
                                     "finish_reason": finish, "usage": usage}) from exc
     if text.strip() == "!":
@@ -659,7 +709,7 @@ def run_problem(config: dict[str, Any], upstream: Any, problem: dict[str, Any], 
                 if old_raw and old_raw == directory / f"{step_id}.raw.json" and raw and raw.get("generation_error"):
                     atomic_json(directory / f"{step_id}.attempt-1.json", raw)
                 try:
-                    response = generate(config, prompt)
+                    response = request_generation(config, prompt)
                     if not isinstance(response, dict):
                         raise GenerationIncomplete("Invalid generation response", {})
                     code = upstream.extract_code(response["content"])
@@ -711,7 +761,7 @@ def run_problem(config: dict[str, Any], upstream: Any, problem: dict[str, Any], 
                 future.set_result(saved)
             else:
                 previous_failure = Path(config["output"]) / "errors" / f"round_{round_no}" / f"grading_{step_id}.json"
-                if old_directory and previous_failure.is_file():
+                if old_directory and previous_failure.is_file() and dataset_version(config) == "v2":
                     atomic_json(directory / f"{step_id}.grading-retry.json", {"step_id": step_id})
                 try:
                     future = grader.submit(grade_step, config, cumulative, step["test_cases"], step_id, directory, stop)
@@ -938,7 +988,7 @@ def main() -> None:
                     stop.set()
                     raise
         rounds.sort(key=lambda r: r["round"])
-        if any(r.get("status") == "incomplete" for r in rounds):
+        if dataset_version(config) == "v2" and any(r.get("status") == "incomplete" for r in rounds):
             print("Initial pass complete; retrying incomplete problems once", flush=True)
             retry_config = {**config, "_resume_source": str(output), "_resume_model": config["model"]["name"]}
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(config["benchmark"]["rounds"], config.get("execution_policy", {}).get("max_active_rounds", 1))) as executor:
@@ -950,7 +1000,7 @@ def main() -> None:
             incomplete = [{"round": r["round"], "failures": r.get("incomplete", [])} for r in rounds if r.get("status") == "incomplete"]
             atomic_json(output / "final-summary.json", {"status": "incomplete", "metrics": {},
                         "error_stats": {"incomplete_rounds": len(incomplete)}, "details": {"incomplete": incomplete}})
-            print("Incomplete after one retry; no official score", flush=True)
+            print("Incomplete evaluation; no official score", flush=True)
             return
         summary = make_summary(config, rounds)
         atomic_json(output / "final-summary.json", summary)
